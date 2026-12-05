@@ -1,104 +1,106 @@
 # edge-sentinel
 
-edge-sentinel 是一个运行在 Cloudflare Workers 上的安全自动化项目（纯 TypeScript，无框架、无运行时依赖）。它定时分析账户下所有 Zone 的边缘流量，找出疑似恶意 IP（扫描器、暴力探测、刷错误码等），自动为其添加 JS Challenge 级别的 IP Access Rule，并在其收敛后自动释放，实现"检测 → 挑战 → 复核 → 释放"的闭环。
+[中文 README](README.zh.md)
 
-## 架构
+edge-sentinel is a security-automation project running on Cloudflare Workers (pure TypeScript, no framework, no runtime dependencies). It periodically analyzes edge traffic across all zones in an account, identifies suspected malicious IPs (scanners, brute-force probes, error-code flooding, etc.), automatically applies JS Challenge IP Access Rules to them, and releases them once they quiet down — a full "detect → challenge → review → release" loop.
 
-项目由两个 Cron 闭环组成（见 `wrangler.toml` 的 `[triggers]`）：
+## Architecture
 
-- **分析循环（每 15 分钟，`*/15 * * * *`）**：遍历账户下所有 Zone，拉取 GraphQL 分析与 Observability 遥测数据，按 IP 聚合特征向量，调用 Workers AI（JSON 模式）给出判定；同一 IP 累计被判定为恶意达到阈值（默认 3 次）后，自动创建 Zone 级 IP Access Rule（`mode: "js_challenge"`），并将基线数据写入 D1 以便后续复核。
-- **释放循环（每日，`23 3 * * *`）**：复查所有处于 challenged 状态的 IP。若其 404/429 流量相对封禁时基线下降 ≥ 90%，或已过 7 天窗口仍保持安静，则删除对应 Access Rule 并标记为 released。
+The project consists of two cron loops (see `[triggers]` in `wrangler.toml`):
 
-Cron 调度入口在 `src/index.ts`，按 `event.cron` 分发到 `runAnalysisLoop` / `runReleaseLoop`，并通过 `ctx.waitUntil` 保证异步任务执行完整。
+- **Analysis loop (every 15 minutes, `*/15 * * * *`)**: iterates over all zones in the account, pulls GraphQL analytics and Observability telemetry, aggregates per-IP feature vectors, and asks Workers AI (JSON mode) for a verdict. Once the same IP has been judged malicious a threshold number of times (default 3), a zone-level IP Access Rule (`mode: "js_challenge"`) is created automatically, and a baseline is written to D1 for later review.
+- **Release loop (daily, `23 3 * * *`)**: re-checks every IP in the `challenged` state. If its 404/429 volume has dropped ≥ 90% relative to the challenge-time baseline, or it has stayed quiet past the 7-day window, the Access Rule is deleted and the IP marked `released`.
 
-## 数据源
+The cron entry point lives in `src/index.ts`, dispatching on `event.cron` to `runAnalysisLoop` / `runReleaseLoop`, with `ctx.waitUntil` guaranteeing the async work completes.
 
-- **GraphQL Analytics（主要来源）**
-  - `firewallEventsAdaptiveGroups`：WAF / 防火墙事件，按 clientIP / clientASN / userAgent 分组。
-  - `httpRequestsAdaptiveGroups`：仅取 `edgeResponseStatus IN (404, 429)` 的请求，按 clientIP / 状态码 / 路径分组。
-  - 两组查询都带 `confidence(level: 0.95)` 置信区间。**判定一律使用 `lower`（置信下界），绝不使用 `estimate`**，避免自适应采样高估导致的误伤。
-- **Workers Observability `telemetry/query`（补充来源）**：补充统计 404/429 计数，用于交叉验证 GraphQL 结果。
-- **Radar ASN 分类 + D1 缓存**：通过 Cloudflare Radar 查询 ASN 类型（ACCESS_ISP / HOSTING_CLOUD_CONTENT / ORGANIZATION / UNKNOWN），结果缓存到 D1 `asn_cache` 表（7 天 TTL）。ACCESS_ISP（运营商/住宅宽带）以及搜索引擎爬虫会被排除，不参与封禁判定。
+## Data sources
 
-## D1 表结构
+- **GraphQL Analytics (primary)**
+  - `firewallEventsAdaptiveGroups`: WAF / firewall events, grouped by clientIP / clientASN / userAgent.
+  - `httpRequestsAdaptiveGroups`: only requests with `edgeResponseStatus IN (404, 429)`, grouped by clientIP / status / path.
+  - Both queries request `confidence(level: 0.95)` intervals. **All judgements use the `lower` confidence bound, never `estimate`**, avoiding false positives caused by adaptive-sampling overestimates.
+- **Workers Observability `telemetry/query` (supplementary)**: additional 404/429 counts to cross-check the GraphQL results. If the token lacks the required permission this source degrades gracefully to an empty result and the loop keeps working.
+- **Radar ASN classification + D1 cache**: ASN types (ACCESS_ISP / HOSTING_CLOUD_CONTENT / ORGANIZATION / UNKNOWN) are looked up via Cloudflare Radar and cached in the D1 `asn_cache` table (7-day TTL). ACCESS_ISP sources (consumer ISPs / residential broadband) and search-engine crawlers are excluded from any banning decision.
 
-见 `migrations/0001_init.sql`：
+## D1 schema
 
-### `ip_findings` —— IP 判定与封禁状态
+See `migrations/0001_init.sql`:
 
-| 字段 | 类型 | 说明 |
+### `ip_findings` — IP verdict and challenge state
+
+| Column | Type | Description |
 | --- | --- | --- |
-| `zone_id` | TEXT | Zone ID（与 `ip` 组成主键） |
-| `ip` | TEXT | 客户端 IP |
-| `malicious_hits` | INTEGER | 累计被 AI 判定为恶意的次数（默认 ≥ 3 触发封禁） |
+| `zone_id` | TEXT | Zone ID (primary key together with `ip`) |
+| `ip` | TEXT | Client IP |
+| `malicious_hits` | INTEGER | Cumulative count of AI malicious verdicts (default ≥ 3 triggers a challenge) |
 | `status` | TEXT | `watching` / `challenged` / `released` |
-| `rule_id` | TEXT | 已创建的 Access Rule ID（释放时据此删除） |
-| `challenged_at` | TEXT | 封禁时间（ISO 字符串） |
-| `released_at` | TEXT | 释放时间 |
-| `baseline_failed` | REAL | 封禁时 404/429 流量基线（释放复核的对照值） |
-| `last_score` | INTEGER | 最近一次 AI 评分（0–100） |
-| `last_reason` | TEXT | 最近一次 AI 判定理由 |
-| `last_seen_at` | TEXT | 最近一次在流量中出现的时间 |
+| `rule_id` | TEXT | ID of the created Access Rule (used to delete it on release) |
+| `challenged_at` | TEXT | Challenge time (ISO string) |
+| `released_at` | TEXT | Release time |
+| `baseline_failed` | REAL | 404/429 volume baseline at challenge time (reference for release review) |
+| `last_score` | INTEGER | Most recent AI score (0–100) |
+| `last_reason` | TEXT | Most recent AI verdict reason |
+| `last_seen_at` | TEXT | Last time the IP appeared in traffic |
 
-另有索引 `idx_ip_findings_status(status)`。
+Index: `idx_ip_findings_status(status)`.
 
-### `asn_cache` —— ASN 分类缓存
+### `asn_cache` — ASN classification cache
 
-| 字段 | 类型 | 说明 |
+| Column | Type | Description |
 | --- | --- | --- |
-| `asn` | INTEGER | ASN 号（主键） |
+| `asn` | INTEGER | ASN number (primary key) |
 | `asn_type` | TEXT | `ACCESS_ISP` / `HOSTING_CLOUD_CONTENT` / `ORGANIZATION` / `UNKNOWN` |
-| `fetched_at` | INTEGER | 缓存写入时间（Unix 秒），7 天 TTL |
+| `fetched_at` | INTEGER | Cache write time (Unix seconds), 7-day TTL |
 
-## 部署步骤
+## Deployment
 
 ```bash
-# 1. 安装依赖
+# 1. Install dependencies
 npm install
 
-# 2. 创建 D1 数据库，并把输出的 database_id 填入 wrangler.toml 的
-#    [[d1_databases]] database_id
+# 2. Create the D1 database and paste the printed database_id into
+#    [[d1_databases]] database_id in wrangler.toml
 wrangler d1 create edge-sentinel
 
-# 3. 应用迁移（建表）
+# 3. Apply migrations (create tables)
 wrangler d1 migrations apply edge-sentinel --remote
 
-# 4. 写入 Cloudflare API Token（作为 secret，不要写进任何文件）
+# 4. Store the Cloudflare API token (as a secret — never in any file)
 wrangler secret put CF_API_TOKEN
 
-# 5. 在 wrangler.toml 的 [vars] 中填写 ACCOUNT_ID
+# 5. Fill in ACCOUNT_ID under [vars] in wrangler.toml
 
-# 6. 部署
+# 6. Deploy
 wrangler deploy
 ```
 
-## API Token 最小权限
+## Minimum API token permissions
 
-`CF_API_TOKEN` 只需授予以下权限：
+`CF_API_TOKEN` only needs:
 
-- **Zone Read**（列出 Zone、查询分析数据）
-- **Analytics Read**（GraphQL Analytics）
-- **Firewall Services Edit**（创建 / 删除 IP Access Rule）
-- **Workers Observability Read**（telemetry/query 补充数据）
+- **Zone Read** (list zones, query analytics)
+- **Analytics Read** (GraphQL Analytics)
+- **Firewall Services Edit** (create / delete IP Access Rules)
+- **Workers Observability Edit** (account-level; optional — the `telemetry/query` endpoint only accepts the Write scope. Without it the supplementary source is skipped and GraphQL covers 404/429 on its own.)
 
-## 可调阈值变量（wrangler.toml `[vars]`）
+## Tunable thresholds (`[vars]` in wrangler.toml)
 
-| 变量 | 默认值 | 说明 |
+| Variable | Default | Description |
 | --- | --- | --- |
-| `AI_MODEL` | `@cf/openai/gpt-oss-20b` | Workers AI 判定所用模型 |
-| `SCORE_THRESHOLD` | `70` | AI 评分（0–100）达到该值才计为一次恶意判定 |
-| `MALICIOUS_HITS_THRESHOLD` | `3` | 累计恶意判定次数达到该值才创建 JS Challenge 规则 |
-| `MIN_SAMPLE_SIZE` | `30` | 置信区间样本量低于该值的 IP 不参与判定（数据不足） |
-| `RELEASE_DROP_RATIO` | `0.9` | 释放条件：404/429 流量相对基线下降比例 ≥ 该值 |
-| `RELEASE_WINDOW_DAYS` | `7` | 封禁后超过该天数仍安静的 IP 直接释放 |
+| `AI_MODEL` | `@cf/openai/gpt-oss-20b` | Workers AI model used for verdicts |
+| `SCORE_THRESHOLD` | `70` | AI score (0–100) required to count as one malicious hit |
+| `MALICIOUS_HITS_THRESHOLD` | `3` | Cumulative malicious hits required before a JS Challenge rule is created |
+| `MIN_SAMPLE_SIZE` | `30` | IPs whose confidence-interval sample size falls below this are not judged (insufficient data) |
+| `RELEASE_DROP_RATIO` | `0.9` | Release condition: 404/429 volume drop relative to baseline ≥ this value |
+| `RELEASE_WINDOW_DAYS` | `7` | IPs still quiet after this many days post-challenge are released |
 
-## 运维备注
+## Operations notes
 
-- **手工覆盖 ASN 分类**：直接向 `asn_cache` 插入一行即可强制某个 ASN 的分类（7 天 TTL 内生效）：
+- **Manually overriding an ASN classification**: insert a row into `asn_cache` to force the classification of an ASN (takes effect within the 7-day TTL):
 
   ```sql
   INSERT OR REPLACE INTO asn_cache (asn, asn_type, fetched_at)
   VALUES (12345, 'HOSTING_CLOUD_CONTENT', unixepoch());
   ```
 
-- **不要在任何文件中写入真实密钥**。`CF_API_TOKEN` 一律通过 `wrangler secret put` 注入；`wrangler.toml` 中的 `database_id`、`ACCOUNT_ID` 属于账号标识而非密钥，但也请勿提交真实生产值到公开仓库。
+- **Never write real secrets into any file.** `CF_API_TOKEN` must be injected via `wrangler secret put`. The `database_id` and `ACCOUNT_ID` in `wrangler.toml` are account identifiers rather than secrets, but avoid committing real production values to a public repository anyway.
