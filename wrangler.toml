@@ -1,0 +1,30 @@
+name = "edge-sentinel"
+main = "src/index.ts"
+compatibility_date = "2026-12-05"
+
+[ai]
+binding = "AI"
+
+# Run `wrangler d1 create edge-sentinel` and paste the real database_id here.
+[[d1_databases]]
+binding = "DB"
+database_name = "edge-sentinel"
+database_id = "6e9e8835-3ca0-44ad-a9fb-0173fdf59393"
+
+[triggers]
+crons = ["*/15 * * * *", "23 3 * * *"]
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+[vars]
+ACCOUNT_ID = "89969bdf9d5ab8202f8ad8b8ae2c40b8"
+AI_MODEL = "@cf/openai/gpt-oss-20b"
+SCORE_THRESHOLD = "70"
+MALICIOUS_HITS_THRESHOLD = "3"
+MIN_SAMPLE_SIZE = "30"
+RELEASE_DROP_RATIO = "0.9"
+RELEASE_WINDOW_DAYS = "7"
