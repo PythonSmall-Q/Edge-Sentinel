@@ -14,7 +14,7 @@ const FIREWALL_EVENTS_QUERY = `
           count
           dimensions {
             clientIP
-            clientASN
+            clientAsn
             userAgent
           }
           confidence(level: 0.95) {
@@ -94,7 +94,7 @@ function unwrapGroups<TGroup, TDimensions>(
   return zone.groups.map((group) => toFlat(group, group.confidence.count));
 }
 
-// firewallEventsAdaptiveGroups over [start, end), grouped by clientIP/clientASN/userAgent.
+// firewallEventsAdaptiveGroups over [start, end), grouped by clientIP/clientAsn/userAgent.
 // Judgements must use count.lower (95% confidence lower bound), never estimate.
 export async function queryFirewallEvents(
   env: Env,
@@ -103,14 +103,14 @@ export async function queryFirewallEvents(
   end: string,
 ): Promise<FirewallGroup[]> {
   const data = await cfGraphql<
-    GroupsData<RawGroup<{ clientIP: string; clientASN: number; userAgent: string }>>
+    GroupsData<RawGroup<{ clientIP: string; clientAsn: number; userAgent: string }>>
   >(env, FIREWALL_EVENTS_QUERY, { zoneTag: zoneId, start, end });
   const groups = unwrapGroups<
     FirewallGroup,
-    { clientIP: string; clientASN: number; userAgent: string }
+    { clientIP: string; clientAsn: number; userAgent: string }
   >(data, zoneId, "graphql.firewall_events", (group, count) => ({
     clientIP: group.dimensions.clientIP,
-    clientASN: group.dimensions.clientASN,
+    clientASN: group.dimensions.clientAsn,
     userAgent: group.dimensions.userAgent,
     count,
   }));

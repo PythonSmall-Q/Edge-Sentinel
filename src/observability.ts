@@ -2,55 +2,134 @@ import { cfApi } from "./cf";
 import { log, logError } from "./config";
 import type { TelemetryIpCount } from "./types";
 
-// Workers Observability telemetry query request body (calculations view).
+type FieldType = "string" | "number" | "boolean";
+
+interface TelemetryKey {
+  key: string;
+  type: FieldType;
+}
+
 interface TelemetryQueryBody {
   queryId: string;
   view: "calculations";
-  timeframe: { from: string; to: string };
+  chartType: "aggregate";
+  limit: number;
+  timeframe: { from: number; to: number };
   parameters: {
     datasets: string[];
-    calculations: Array<{ operator: "count" }>;
-    groupBys: string[];
+    calculations: Array<{ operator: "count"; alias: string }>;
+    groupBys: Array<{ type: FieldType; value: string }>;
     filters: Array<{
-      key: string;
-      operation: string;
-      type: "number" | "string";
-      value: unknown;
+      kind: "group";
+      filterCombination: "or";
+      filters: Array<{
+        key: string;
+        operation: "eq";
+        type: FieldType;
+        value: number;
+      }>;
     }>;
+    orderBy: { value: string; order: "desc" };
   };
 }
 
-interface TelemetryQueryResponse {
-  runId?: string;
-  status?: string;
-  progress?: number;
-  calculationGroups?: Array<{
-    keys?: Record<string, unknown>;
-    calculations?: Array<{ operator?: string; value?: unknown }>;
-    results?: Array<{ keys?: Record<string, unknown>; value?: unknown }>;
+interface CalculationAggregate {
+  count?: number;
+  value?: number;
+  groups?: Array<{ key: string; value: unknown }>;
+}
+
+interface TelemetryQueryResult {
+  calculations?: Array<{
+    calculation?: string;
+    alias?: string;
+    aggregates?: CalculationAggregate[];
   }>;
 }
 
-const IP_KEY_CANDIDATES = ["clientIP", "clientIp", "client_ip", "ip"];
-const STATUS_KEY_CANDIDATES = ["status", "edgeResponseStatus", "responseStatus"];
+const STATUS_KEY_PREFERENCE = ["$metadata.statusCode", "$workers.event.status"];
+const IP_KEY_PATTERNS = [/clientip$/i, /(^|\.)ip$/i];
 
-function buildQueryBody(start: string, end: string): TelemetryQueryBody {
+function selectField(
+  keys: TelemetryKey[],
+  preferred: string[],
+  patterns: RegExp[],
+  type?: FieldType,
+): TelemetryKey | undefined {
+  const candidates = keys.filter((k) => (type ? k.type === type : true));
+  for (const name of preferred) {
+    const hit = candidates.find((k) => k.key.toLowerCase() === name.toLowerCase());
+    if (hit) return hit;
+  }
+  for (const pattern of patterns) {
+    const hit = candidates.find((k) => pattern.test(k.key));
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+// Discover the exact status / client-IP field names in this account's
+// telemetry dataset instead of guessing them (unknown keys cause HTTP 400).
+async function discoverFields(
+  env: Env,
+  fromMs: number,
+  toMs: number,
+): Promise<{ status: TelemetryKey; ip: TelemetryKey }> {
+  const keys = await cfApi<TelemetryKey[]>(
+    env,
+    `/accounts/${env.ACCOUNT_ID}/workers/observability/telemetry/keys`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        datasets: ["cloudflare-workers"],
+        from: fromMs,
+        to: toMs,
+        limit: 1000,
+      }),
+    },
+  );
+  const list = Array.isArray(keys) ? keys : [];
+  const status = selectField(list, STATUS_KEY_PREFERENCE, [/status(code)?$/i], "number");
+  const ip = selectField(list, [], IP_KEY_PATTERNS, "string");
+  if (!status || !ip) {
+    const available = list.map((k) => k.key).slice(0, 30).join(", ");
+    throw new Error(
+      `telemetry field discovery failed (status=${status?.key ?? "missing"}, ip=${ip?.key ?? "missing"}); available keys: ${available}`,
+    );
+  }
+  return { status, ip };
+}
+
+function buildQueryBody(
+  fromMs: number,
+  toMs: number,
+  status: TelemetryKey,
+  ip: TelemetryKey,
+): TelemetryQueryBody {
   return {
     queryId: `edge-sentinel-404-429-${Date.now()}`,
     view: "calculations",
-    timeframe: { from: start, to: end },
+    chartType: "aggregate",
+    limit: 2000,
+    timeframe: { from: fromMs, to: toMs },
     parameters: {
       datasets: ["cloudflare-workers"],
-      calculations: [{ operator: "count" }],
-      groupBys: ["$workers.event.status", "$workers.event.clientIP"],
+      calculations: [{ operator: "count", alias: "requests" }],
+      groupBys: [
+        { type: status.type, value: status.key },
+        { type: ip.type, value: ip.key },
+      ],
       filters: [
         {
-          key: "$workers.event.status",
-          operation: "in",
-          type: "number",
-          value: [404, 429],
+          kind: "group",
+          filterCombination: "or",
+          filters: [
+            { key: status.key, operation: "eq", type: status.type, value: 404 },
+            { key: status.key, operation: "eq", type: status.type, value: 429 },
+          ],
         },
       ],
+      orderBy: { value: "requests", order: "desc" },
     },
   };
 }
@@ -64,98 +143,29 @@ function asFiniteNumber(value: unknown): number | null {
   return null;
 }
 
-function asNonEmptyString(value: unknown): string | null {
-  return typeof value === "string" && value !== "" ? value : null;
-}
-
-// Find the first present key among candidates in a flat record.
-function pick(record: Record<string, unknown>, candidates: string[]): unknown {
-  for (const key of candidates) {
-    if (key in record && record[key] !== undefined && record[key] !== null) {
-      return record[key];
-    }
-  }
-  return undefined;
-}
-
-// Extract (clientIP, status, count) from a single group/row. Returns null if
-// any field is missing or unparseable — partial rows are skipped, not fatal.
-function extractRow(record: Record<string, unknown>): TelemetryIpCount | null {
-  const ip = asNonEmptyString(pick(record, IP_KEY_CANDIDATES));
-  const status = asFiniteNumber(pick(record, STATUS_KEY_CANDIDATES));
-  if (ip === null || status === null) return null;
-  return { clientIP: ip, status, count: 0 };
-}
-
-function readCount(value: unknown): number {
-  const direct = asFiniteNumber(value);
-  if (direct !== null) return direct;
-  // Some shapes nest the number: { value: { count: 3 } } or { value: "3" }.
-  if (typeof value === "object" && value !== null) {
-    const nested = asFiniteNumber((value as Record<string, unknown>).count);
-    if (nested !== null) return nested;
-  }
-  return 0;
-}
-
-// Walk the response tolerantly: the exact envelope is not guaranteed, so
-// accept any array of objects that carries an ip key plus a status key, and
-// take the count from an adjacent `count` / `value` / `calculations` field.
-function extractRows(json: unknown): TelemetryIpCount[] {
+function extractAggregates(
+  result: TelemetryQueryResult,
+  statusKey: string,
+  ipKey: string,
+): TelemetryIpCount[] {
   const out: TelemetryIpCount[] = [];
-  const seen = new Set<string>();
-
-  const push = (row: TelemetryIpCount, count: number): void => {
-    if (count <= 0) return;
-    const dedupeKey = `${row.clientIP}|${row.status}`;
-    if (seen.has(dedupeKey)) return;
-    seen.add(dedupeKey);
-    row.count = count;
-    out.push(row);
-  };
-
-  const visit = (node: unknown): void => {
-    if (Array.isArray(node)) {
-      for (const item of node) visit(item);
-      return;
-    }
-    if (typeof node !== "object" || node === null) return;
-    const obj = node as Record<string, unknown>;
-
-    // Shape A: { keys: {...}, calculations: [{ operator: "count", value: n }] }
-    if (typeof obj.keys === "object" && obj.keys !== null) {
-      const row = extractRow(obj.keys as Record<string, unknown>);
-      if (row !== null) {
-        const calcs = Array.isArray(obj.calculations) ? obj.calculations : [];
-        let count = 0;
-        for (const calc of calcs) {
-          if (typeof calc === "object" && calc !== null) {
-            const c = calc as Record<string, unknown>;
-            if (c.operator === undefined || c.operator === "count") {
-              count += readCount(c.value);
-            }
-          }
-        }
-        if (count === 0) count = readCount(obj.value);
-        push(row, count);
+  for (const calc of result.calculations ?? []) {
+    for (const agg of calc.aggregates ?? []) {
+      const groupValues = new Map((agg.groups ?? []).map((g) => [g.key, g.value]));
+      const clientIP = groupValues.get(ipKey);
+      const status = asFiniteNumber(groupValues.get(statusKey));
+      const count = asFiniteNumber(agg.count) ?? asFiniteNumber(agg.value);
+      if (
+        typeof clientIP === "string" &&
+        clientIP !== "" &&
+        status !== null &&
+        count !== null &&
+        count > 0
+      ) {
+        out.push({ clientIP, status, count });
       }
     }
-
-    // Shape B: flat row { clientIP, status, count|value }
-    if (typeof obj.keys !== "object") {
-      const row = extractRow(obj);
-      if (row !== null) {
-        push(row, readCount(obj.count ?? obj.value ?? obj.total));
-      }
-    }
-
-    // Recurse into known containers.
-    for (const key of ["results", "calculationGroups", "data", "groups", "rows"]) {
-      if (key in obj) visit(obj[key]);
-    }
-  };
-
-  visit(json);
+  }
   return out;
 }
 
@@ -167,22 +177,27 @@ export async function queryFailedTelemetry(
   end: string,
 ): Promise<TelemetryIpCount[]> {
   try {
-    const body = buildQueryBody(start, end);
-    const result = await cfApi<TelemetryQueryResponse | unknown>(
+    const fromMs = Date.parse(start);
+    const toMs = Date.parse(end);
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || fromMs >= toMs) {
+      throw new Error(`invalid telemetry timeframe: ${start}..${end}`);
+    }
+
+    const { status, ip } = await discoverFields(env, fromMs, toMs);
+    const body = buildQueryBody(fromMs, toMs, status, ip);
+    const result = await cfApi<TelemetryQueryResult>(
       env,
       `/accounts/${env.ACCOUNT_ID}/workers/observability/telemetry/query`,
       { method: "POST", body: JSON.stringify(body) },
     );
 
-    const rows = extractRows(result);
+    const rows = extractAggregates(result, status.key, ip.key);
     log("telemetry_query_ok", {
       start,
       end,
+      statusKey: status.key,
+      ipKey: ip.key,
       rows: rows.length,
-      runId:
-        typeof result === "object" && result !== null && "runId" in result
-          ? (result as TelemetryQueryResponse).runId
-          : undefined,
     });
     return rows;
   } catch (err) {

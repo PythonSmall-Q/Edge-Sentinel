@@ -5,7 +5,7 @@ export class CfApiError extends Error {
     public status: number,
     public body: string,
   ) {
-    super(`Cloudflare API ${status}: ${body.slice(0, 300)}`);
+    super(`Cloudflare API ${status}: ${body.slice(0, 1000)}`);
   }
 }
 
