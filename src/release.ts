@@ -9,13 +9,16 @@ import { numVar, log, logError } from "./config";
 import type { IpFinding, TelemetryIpCount } from "./types";
 
 function postVolume(
-  groups: { clientIP: string; count: { lower: number } }[],
+  groups: { clientIP: string; edgeResponseStatus: number; count: { lower: number } }[],
   telemetry: { clientIP: string; count: number }[],
   ip: string,
 ): number {
   let total = 0;
   for (const g of groups) {
-    if (g.clientIP === ip) total += g.count.lower;
+    // Match the 404/429 baseline; 403s from the JS Challenge itself don't count.
+    if (g.clientIP === ip && (g.edgeResponseStatus === 404 || g.edgeResponseStatus === 429)) {
+      total += g.count.lower;
+    }
   }
   for (const t of telemetry) {
     if (t.clientIP === ip) total += t.count;

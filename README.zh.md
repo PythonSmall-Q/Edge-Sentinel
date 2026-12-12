@@ -8,7 +8,7 @@ edge-sentinel 是一个运行在 Cloudflare Workers 上的安全自动化项目�
 
 项目由两个 Cron 闭环组成（见 `wrangler.toml` 的 `[triggers]`）：
 
-- **分析循环（每 15 分钟，`*/15 * * * *`）**：遍历账户下所有 Zone，拉取 GraphQL 分析与 Observability 遥测数据，按 IP 聚合特征向量，调用 Workers AI（JSON 模式）给出判定；同一 IP 累计被判定为恶意达到阈值（默认 3 次）后，自动创建 Zone 级 IP Access Rule（`mode: "js_challenge"`），并将基线数据写入 D1 以便后续复核。
+- **分析循环（每 15 分钟，`*/15 * * * *`）**：遍历账户下所有 Zone，拉取 GraphQL 分析与 Observability 遥测数据，按 IP 聚合特征向量（包含**全状态码**的敏感路径探测，前端 200 兜底页下的扫描行为同样会被识别），调用 Workers AI（JSON 模式）给出判定。高置信度扫描（`score >= 90` 且探测命中 ≥ 5）单次即封；其余恶意 IP 在 D1 中按 24 小时滚动窗口累计 `malicious_hits`（良性判定衰减 1 次），达到 3 次后创建 Zone 级 IP Access Rule（`mode: "js_challenge"`），并将基线数据写入 D1 以便后续复核。
 - **释放循环（每日，`23 3 * * *`）**：复查所有处于 challenged 状态的 IP。若其 404/429 流量相对封禁时基线下降 ≥ 90%，或已过 7 天窗口仍保持安静，则删除对应 Access Rule 并标记为 released。
 
 Cron 调度入口在 `src/index.ts`，按 `event.cron` 分发到 `runAnalysisLoop` / `runReleaseLoop`，并通过 `ctx.waitUntil` 保证异步任务执行完整。
@@ -17,7 +17,7 @@ Cron 调度入口在 `src/index.ts`，按 `event.cron` 分发到 `runAnalysisLoo
 
 - **GraphQL Analytics（主要来源）**
   - `firewallEventsAdaptiveGroups`：WAF / 防火墙事件，按 clientIP / clientASN / userAgent 分组。
-  - `httpRequestsAdaptiveGroups`：仅取 `edgeResponseStatus IN (404, 429)` 的请求，按 clientIP / 状态码 / 路径分组。
+  - `httpRequestsAdaptiveGroups`：所有失败响应（`edgeResponseStatus >= 400`），外加一条**全状态码**敏感路径探测查询（`clientRequestPath_like` 通配符），用于识别返回 200 兜底页的扫描器。
   - 两组查询都带 `confidence(level: 0.95)` 置信区间。**判定一律使用 `lower`（置信下界），绝不使用 `estimate`**，避免自适应采样高估导致的误伤。
 - **Workers Observability `telemetry/query`（补充来源）**：补充统计 404/429 计数，用于交叉验证 GraphQL 结果。
 - **Radar ASN 分类 + D1 缓存**：通过 Cloudflare Radar 查询 ASN 类型（ACCESS_ISP / HOSTING_CLOUD_CONTENT / ORGANIZATION / UNKNOWN），结果缓存到 D1 `asn_cache` 表（7 天 TTL）。ACCESS_ISP（运营商/住宅宽带）以及搜索引擎爬虫会被排除，不参与封禁判定。
@@ -32,7 +32,8 @@ Cron 调度入口在 `src/index.ts`，按 `event.cron` 分发到 `runAnalysisLoo
 | --- | --- | --- |
 | `zone_id` | TEXT | Zone ID（与 `ip` 组成主键） |
 | `ip` | TEXT | 客户端 IP |
-| `malicious_hits` | INTEGER | 累计被 AI 判定为恶意的次数（默认 ≥ 3 触发封禁） |
+| `malicious_hits` | INTEGER | 滚动窗口内累计被 AI 判定为恶意的次数（默认 ≥ 3 触发封禁；高置信度扫描 1 次即封） |
+| `first_hit_at` | TEXT | 当前滚动命中窗口的起点（ISO 字符串） |
 | `status` | TEXT | `watching` / `challenged` / `released` |
 | `rule_id` | TEXT | 已创建的 Access Rule ID（释放时据此删除） |
 | `challenged_at` | TEXT | 封禁时间（ISO 字符串） |
@@ -90,7 +91,10 @@ wrangler deploy
 | `AI_MODEL` | `@cf/openai/gpt-oss-20b` | Workers AI 判定所用模型 |
 | `SCORE_THRESHOLD` | `70` | AI 评分（0–100）达到该值才计为一次恶意判定 |
 | `MALICIOUS_HITS_THRESHOLD` | `3` | 累计恶意判定次数达到该值才创建 JS Challenge 规则 |
-| `MIN_SAMPLE_SIZE` | `30` | 置信区间样本量低于该值的 IP 不参与判定（数据不足） |
+| `MIN_SAMPLE_SIZE` | `30` | 置信区间样本量低于该值的 IP 不参与判定（若探测命中 ≥ 3 且样本量 ≥ 10 仍会判定，覆盖慢扫描） |
+| `INSTANT_SCORE_THRESHOLD` | `90` | 单次直封所需的最低 AI 评分（需同时满足探测命中数） |
+| `INSTANT_PROBE_HITS` | `5` | 单次直封所需的最低敏感路径探测命中数 |
+| `HIT_WINDOW_HOURS` | `24` | `malicious_hits` 滚动累计窗口（小时），每次良性判定衰减 1 次 |
 | `RELEASE_DROP_RATIO` | `0.9` | 释放条件：404/429 流量相对基线下降比例 ≥ 该值 |
 | `RELEASE_WINDOW_DAYS` | `7` | 封禁后超过该天数仍安静的 IP 直接释放 |
 

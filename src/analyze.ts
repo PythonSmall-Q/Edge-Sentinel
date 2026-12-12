@@ -1,5 +1,10 @@
 import { listZones } from "./zones";
-import { queryFirewallEvents, queryFailedRequests } from "./graphql";
+import {
+  queryFirewallEvents,
+  queryFailedRequests,
+  queryProbeRequests,
+  queryHttpVolumes,
+} from "./graphql";
 import { queryFailedTelemetry } from "./observability";
 import { getAsnType } from "./radar";
 import { isSearchEngineBot } from "./bots";
@@ -7,7 +12,14 @@ import { buildFeatures } from "./aggregate";
 import { judgeIp } from "./ai";
 import { createJsChallengeRule } from "./rules";
 import { numVar, log, logError } from "./config";
-import type { Zone, FirewallGroup, StatusGroup, TelemetryIpCount, IpFeatures } from "./types";
+import type {
+  Zone,
+  FirewallGroup,
+  StatusGroup,
+  TelemetryIpCount,
+  IpFeatures,
+  ConfidentCount,
+} from "./types";
 
 const WINDOW_MINUTES = 15;
 const ZONE_BATCH_SIZE = 4;
@@ -15,9 +27,16 @@ const ZONE_BATCH_SIZE = 4;
 interface ZoneSummary {
   zoneId: string;
   zoneName: string;
-  ipsAnalyzed: number;
+  ipsInWindow: number;
+  ipsJudged: number;
   judgedMalicious: number;
   newlyChallenged: number;
+}
+
+interface FindingState {
+  malicious_hits: number;
+  first_hit_at: string | null;
+  status: string;
 }
 
 export async function runAnalysisLoop(env: Env): Promise<void> {
@@ -30,7 +49,6 @@ export async function runAnalysisLoop(env: Env): Promise<void> {
   log("analysis.start", { zones: zones.length, start: startIso, end: endIso });
 
   const telemetry = await queryFailedTelemetry(env, startIso, endIso);
-
   const minSampleSize = numVar(env.MIN_SAMPLE_SIZE, 30);
   const scoreThreshold = numVar(env.SCORE_THRESHOLD, 70);
 
@@ -41,6 +59,8 @@ export async function runAnalysisLoop(env: Env): Promise<void> {
         Promise.all([
           queryFirewallEvents(env, zone.id, startIso, endIso),
           queryFailedRequests(env, zone.id, startIso, endIso),
+          queryProbeRequests(env, zone.id, startIso, endIso),
+          queryHttpVolumes(env, zone.id, startIso, endIso),
         ]),
       ),
     );
@@ -56,16 +76,16 @@ export async function runAnalysisLoop(env: Env): Promise<void> {
         continue;
       }
       try {
-        const [firewall, status] = result.value;
-        const summary = await analyzeZone(
-          env,
-          zone,
+        const [firewall, status, probes, httpVolumes] = result.value;
+        const summary = await analyzeZone(env, zone, {
           firewall,
           status,
+          probes,
+          httpVolumes,
           telemetry,
           minSampleSize,
           scoreThreshold,
-        );
+        });
         log("analysis.zone_summary", { ...summary });
       } catch (err) {
         logError("analysis.zone_failed", err, { zoneId: zone.id, zoneName: zone.name });
@@ -77,33 +97,58 @@ export async function runAnalysisLoop(env: Env): Promise<void> {
 async function analyzeZone(
   env: Env,
   zone: Zone,
-  firewall: FirewallGroup[],
-  status: StatusGroup[],
-  telemetry: TelemetryIpCount[],
-  minSampleSize: number,
-  scoreThreshold: number,
+  input: {
+    firewall: FirewallGroup[];
+    status: StatusGroup[];
+    probes: StatusGroup[];
+    httpVolumes: Array<{ clientIP: string; count: ConfidentCount }>;
+    telemetry: TelemetryIpCount[];
+    minSampleSize: number;
+    scoreThreshold: number;
+  },
 ): Promise<ZoneSummary> {
-  // Resolve each distinct ASN once, then drop rows from ACCESS_ISPs
-  // (consumer ISPs: noisy, low signal) and search-engine bots.
+  const { firewall, status, probes, httpVolumes, telemetry, minSampleSize, scoreThreshold } = input;
+
+  // Resolve each distinct ASN once, then exclude consumer ISPs and search bots
+  // across every data source (including all-status probe rows).
   const asnTypes = new Map<number, string>();
   await Promise.all(
     [...new Set(firewall.map((row) => row.clientASN))].map(async (asn) => {
       asnTypes.set(asn, await getAsnType(env, asn));
     }),
   );
-
-  const filteredFirewall = firewall.filter(
-    (row) => asnTypes.get(row.clientASN) !== "ACCESS_ISP" && !isSearchEngineBot(row.userAgent),
+  const excludedIps = new Set(
+    firewall
+      .filter(
+        (row) => asnTypes.get(row.clientASN) === "ACCESS_ISP" || isSearchEngineBot(row.userAgent),
+      )
+      .map((row) => row.clientIP),
   );
 
-  const features = buildFeatures(zone.id, filteredFirewall, status, telemetry);
+  const features = buildFeatures(
+    zone.id,
+    firewall,
+    status.filter((r) => !excludedIps.has(r.clientIP)),
+    telemetry,
+    probes.filter((r) => !excludedIps.has(r.clientIP)),
+    httpVolumes.filter((r) => !excludedIps.has(r.clientIP)),
+  );
 
+  let ipsJudged = 0;
   let judgedMalicious = 0;
   let newlyChallenged = 0;
 
   for (const feature of features) {
-    if (feature.sampleSize < minSampleSize) continue;
+    const enoughVolume =
+      feature.sampleSize >= minSampleSize ||
+      (feature.sampleSize >= 10 && feature.probeHits >= 3);
+    if (!enoughVolume) continue;
 
+    // Deterministic cost guard: skip AI for IPs with zero probe hits and mostly
+    // non-error traffic.
+    if (feature.probeHits === 0 && feature.failedRatio < 0.5) continue;
+
+    ipsJudged++;
     const verdict = await judgeIp(env, feature);
     if (verdict.malicious && verdict.score >= scoreThreshold) {
       judgedMalicious++;
@@ -118,15 +163,17 @@ async function analyzeZone(
   return {
     zoneId: zone.id,
     zoneName: zone.name,
-    ipsAnalyzed: features.length,
+    ipsInWindow: features.length,
+    ipsJudged,
     judgedMalicious,
     newlyChallenged,
   };
 }
 
-// Upsert a malicious verdict: increment malicious_hits (insert with 1), refresh
-// last_score/last_reason/last_seen_at, and challenge the IP once the hit count
-// reaches the threshold. Returns true when a new JS Challenge rule was created.
+// Record a malicious hit inside a rolling HIT_WINDOW_HOURS window. Sub-threshold
+// IPs stay in `watching` so the next cron run continues accumulating them.
+// High-confidence scanners (score >= INSTANT_SCORE_THRESHOLD with repeated
+// probe hits) are challenged immediately without waiting for 3 hits.
 async function recordMaliciousHit(
   env: Env,
   zoneId: string,
@@ -134,38 +181,48 @@ async function recordMaliciousHit(
   score: number,
   reason: string,
 ): Promise<boolean> {
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const windowMs = numVar(env.HIT_WINDOW_HOURS, 24) * 60 * 60 * 1000;
 
   const existing = await env.DB.prepare(
-    "SELECT * FROM ip_findings WHERE zone_id = ? AND ip = ?",
+    "SELECT malicious_hits, first_hit_at, status FROM ip_findings WHERE zone_id = ? AND ip = ?",
   )
     .bind(zoneId, feature.ip)
-    .first<{ malicious_hits: number; status: string }>();
+    .first<FindingState>();
 
-  const hits = (existing?.malicious_hits ?? 0) + 1;
+  if (existing?.status === "challenged") return false;
 
-  if (existing) {
-    await env.DB.prepare(
-      `UPDATE ip_findings
-       SET malicious_hits = ?, last_score = ?, last_reason = ?, last_seen_at = ?
-       WHERE zone_id = ? AND ip = ?`,
-    )
-      .bind(hits, score, reason, nowIso, zoneId, feature.ip)
-      .run();
-  } else {
-    await env.DB.prepare(
-      `INSERT INTO ip_findings
-         (zone_id, ip, malicious_hits, status, last_score, last_reason, last_seen_at)
-       VALUES (?, ?, 1, 'watching', ?, ?, ?)`,
-    )
-      .bind(zoneId, feature.ip, score, reason, nowIso)
-      .run();
-  }
+  const withinWindow =
+    existing?.first_hit_at != null &&
+    Number.isFinite(Date.parse(existing.first_hit_at)) &&
+    nowMs - Date.parse(existing.first_hit_at) <= windowMs;
 
-  const threshold = numVar(env.MALICIOUS_HITS_THRESHOLD, 3);
-  if (hits < threshold || existing?.status === "challenged") return false;
+  const hits = withinWindow ? existing.malicious_hits + 1 : 1;
+  const firstHitAt = withinWindow ? existing.first_hit_at : nowIso;
 
-  const note = `edge-sentinel: score=${score} hits=${hits}`;
+  await env.DB.prepare(
+    `INSERT INTO ip_findings
+       (zone_id, ip, malicious_hits, first_hit_at, status, last_score, last_reason, last_seen_at)
+     VALUES (?, ?, ?, ?, 'watching', ?, ?, ?)
+     ON CONFLICT (zone_id, ip) DO UPDATE SET
+       malicious_hits = excluded.malicious_hits,
+       first_hit_at = excluded.first_hit_at,
+       last_score = excluded.last_score,
+       last_reason = excluded.last_reason,
+       last_seen_at = excluded.last_seen_at`,
+  )
+    .bind(zoneId, feature.ip, hits, firstHitAt, score, reason, nowIso)
+    .run();
+
+  const instantScore = numVar(env.INSTANT_SCORE_THRESHOLD, 90);
+  const instantProbes = numVar(env.INSTANT_PROBE_HITS, 5);
+  const instantThreat = score >= instantScore && feature.probeHits >= instantProbes;
+  const accumulatedThreat = hits >= numVar(env.MALICIOUS_HITS_THRESHOLD, 3);
+  if (!instantThreat && !accumulatedThreat) return false;
+
+  const trigger = instantThreat && hits < numVar(env.MALICIOUS_HITS_THRESHOLD, 3) ? "instant" : "accumulated";
+  const note = `edge-sentinel: score=${score} hits=${hits} probes=${feature.probeHits} (${trigger})`;
   const ruleId = await createJsChallengeRule(env, zoneId, feature.ip, note);
   const baselineFailed = feature.notFoundCount + feature.rateLimitedCount;
 
@@ -180,16 +237,18 @@ async function recordMaliciousHit(
   log("analysis.ip_challenged", {
     zoneId,
     ip: feature.ip,
+    trigger,
     score,
     hits,
+    probeHits: feature.probeHits,
     ruleId,
     baselineFailed,
   });
   return true;
 }
 
-// Non-malicious verdicts still refresh recency and the latest verdict, but
-// never touch malicious_hits.
+// Sub-threshold / benign verdicts stay in D1 for cross-run accumulation, but
+// decay one stale hit (floor 0) so isolated incidents don't stack forever.
 async function recordBenignVerdict(
   env: Env,
   zoneId: string,
@@ -203,6 +262,10 @@ async function recordBenignVerdict(
        (zone_id, ip, malicious_hits, status, last_score, last_reason, last_seen_at)
      VALUES (?, ?, 0, 'watching', ?, ?, ?)
      ON CONFLICT (zone_id, ip) DO UPDATE SET
+       malicious_hits = CASE
+         WHEN ip_findings.status = 'challenged' THEN ip_findings.malicious_hits
+         ELSE MAX(0, ip_findings.malicious_hits - 1)
+       END,
        last_score = excluded.last_score,
        last_reason = excluded.last_reason,
        last_seen_at = excluded.last_seen_at`,

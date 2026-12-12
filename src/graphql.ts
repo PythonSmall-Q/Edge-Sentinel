@@ -40,7 +40,71 @@ const FAILED_REQUESTS_QUERY = `
           filter: {
             datetime_geq: $start
             datetime_lt: $end
-            edgeResponseStatus_in: [404, 429]
+            edgeResponseStatus_geq: 400
+          }
+          orderBy: [count_DESC]
+        ) {
+          count
+          dimensions {
+            clientIP
+            edgeResponseStatus
+            clientRequestPath
+          }
+          confidence(level: 0.95) {
+            count {
+              estimate
+              lower
+              upper
+              sampleSize
+            }
+          }
+        }
+      }
+    }
+  }
+`;
+
+// Probe-path patterns (GraphQL LIKE wildcards). Queried across ALL status
+// codes so scanners hitting an SPA/Pages 200 fallback page are still caught.
+const PROBE_PATH_LIKE_PATTERNS = [
+  "%wp-admin%",
+  "%wp-login%",
+  "%xmlrpc.php%",
+  "%.env%",
+  "%.git%",
+  "%.svn%",
+  "%phpmyadmin%",
+  "%phpinfo%",
+  "%/etc/passwd%",
+  "%credentials%",
+  "%secret%",
+  "%/actuator%",
+  "%.terraform%",
+  "%composer.json%",
+  "%openapi.json%",
+  "%swagger%",
+  "%.sql%",
+  "%debug.log%",
+  "%nginx.conf%",
+  "%id_rsa%",
+  "%/config%",
+  "%/backup%",
+] as const;
+
+const PROBE_FILTER_OR = PROBE_PATH_LIKE_PATTERNS.map(
+  (pattern) => `{ clientRequestPath_like: ${JSON.stringify(pattern)} }`,
+).join(", ");
+
+const PROBE_REQUESTS_QUERY = `
+  query ProbeRequests($zoneTag: string, $start: Time, $end: Time) {
+    viewer {
+      zones(filter: { zoneTag: $zoneTag }) {
+        httpRequestsAdaptiveGroups(
+          limit: 1000
+          filter: {
+            datetime_geq: $start
+            datetime_lt: $end
+            OR: [${PROBE_FILTER_OR}]
           }
           orderBy: [count_DESC]
         ) {
@@ -118,7 +182,7 @@ export async function queryFirewallEvents(
   return groups;
 }
 
-// httpRequestsAdaptiveGroups over [start, end) filtered to edgeResponseStatus IN (404, 429),
+// httpRequestsAdaptiveGroups over [start, end) filtered to edgeResponseStatus >= 400,
 // grouped by clientIP/edgeResponseStatus/clientRequestPath.
 export async function queryFailedRequests(
   env: Env,
@@ -139,5 +203,76 @@ export async function queryFailedRequests(
     count,
   }));
   log("graphql.failed_requests", { zoneId, start, end, groups: groups.length });
+  return groups;
+}
+
+// Total HTTP request volume per clientIP (all statuses, one row per IP).
+// Unlike firewallEventsAdaptiveGroups this also covers IPs that never
+// triggered a WAF rule, so sampleSize reflects real request volume.
+export async function queryHttpVolumes(
+  env: Env,
+  zoneId: string,
+  start: string,
+  end: string,
+): Promise<Array<{ clientIP: string; count: ConfidentCount }>> {
+  const data = await cfGraphql<
+    GroupsData<RawGroup<Record<string, never>>>
+  >(
+    env,
+    `
+      query HttpVolumes($zoneTag: string, $start: Time, $end: Time) {
+        viewer {
+          zones(filter: { zoneTag: $zoneTag }) {
+            httpRequestsAdaptiveGroups(
+              limit: 1000
+              filter: { datetime_geq: $start, datetime_lt: $end }
+              orderBy: [count_DESC]
+            ) {
+              dimensions {
+                clientIP
+              }
+              confidence(level: 0.95) {
+                count {
+                  estimate
+                  lower
+                  upper
+                  sampleSize
+                }
+              }
+            }
+          }
+        }
+      }
+    `,
+    { zoneTag: zoneId, start, end },
+  );
+  const zone = data.viewer.zones[0];
+  return (zone?.groups ?? []).map((g) => ({
+    clientIP: g.dimensions.clientIP,
+    count: g.confidence.count,
+  }));
+}
+
+// httpRequestsAdaptiveGroups across ALL status codes for paths matching
+// sensitive-file/config probes (catches SPA/Pages 200 fallback probes).
+export async function queryProbeRequests(
+  env: Env,
+  zoneId: string,
+  start: string,
+  end: string,
+): Promise<StatusGroup[]> {
+  const data = await cfGraphql<
+    GroupsData<RawGroup<{ clientIP: string; edgeResponseStatus: number; clientRequestPath: string }>>
+  >(env, PROBE_REQUESTS_QUERY, { zoneTag: zoneId, start, end });
+  const groups = unwrapGroups<
+    StatusGroup,
+    { clientIP: string; edgeResponseStatus: number; clientRequestPath: string }
+  >(data, zoneId, "graphql.probe_requests", (group, count) => ({
+    clientIP: group.dimensions.clientIP,
+    edgeResponseStatus: group.dimensions.edgeResponseStatus,
+    clientRequestPath: group.dimensions.clientRequestPath,
+    count,
+  }));
+  log("graphql.probe_requests", { zoneId, start, end, groups: groups.length });
   return groups;
 }

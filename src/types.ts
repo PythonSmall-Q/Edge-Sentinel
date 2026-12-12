@@ -55,8 +55,11 @@ export interface IpFeatures {
   sampleSize: number;
   notFoundCount: number;
   rateLimitedCount: number;
+  otherFailedCount: number;
   failedRatio: number;
   probeHits: number;
+  probeSuccessCount: number; // probes that got 2xx/3xx (e.g. SPA fallback or exposed file)
+  probeSamples: string[]; // up to 8 distinct probed paths with their status
   distinctPaths: number;
   userAgent: string | null;
   uaSuspicious: boolean;
@@ -73,6 +76,7 @@ export interface IpFinding {
   zone_id: string;
   ip: string;
   malicious_hits: number;
+  first_hit_at: string | null;
   status: "watching" | "challenged" | "released";
   rule_id: string | null;
   challenged_at: string | null;

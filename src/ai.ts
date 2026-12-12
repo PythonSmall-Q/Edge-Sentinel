@@ -8,19 +8,24 @@ const SYSTEM_PROMPT = [
   "shows malicious behavior based on its aggregated request features.",
   "",
   "Strong signals of scanning, brute-force, or resource abuse:",
-  "- Frequent 404 responses (notFoundCount) or 429 rate-limit responses (rateLimitedCount),",
-  "  especially when they dominate the IP's traffic (high failedRatio).",
-  "- Hits on well-known probe paths such as /wp-admin, /.env, /phpmyadmin, /etc/passwd,",
-  "  /xmlrpc.php (reflected in probeHits).",
+  "- Hits on sensitive/credential/config probe paths such as .env, .git, phpinfo,",
+  "  google-credentials.json, /actuator/env, .terraform, db.sql, nginx.conf, /wp-admin,",
+  "  /etc/passwd (reflected in probeHits and probeSamples).",
+  "- CRITICAL: many SPAs / static sites return HTTP 200 with a generic index.html for",
+  "  non-existent paths (frontend fallback). Probing sensitive paths is malicious EVEN",
+  "  when edgeResponseStatus is 200/3xx (probeSuccessCount > 0) — treat probeSamples as",
+  "  the ground truth for what was requested, not the status code alone.",
+  "- Frequent 404 responses (notFoundCount), 403/401 rejections (otherFailedCount), or",
+  "  429 rate-limit responses (rateLimitedCount), especially dominating traffic.",
   "- High path dispersion: many distinctPaths for a single source, typical of a scanner",
   "  crawling for vulnerabilities.",
   "- Empty, generic, or anomalous user agents (uaSuspicious), or obvious tool user agents",
   "  (curl, python-requests, sqlmap, nikto, etc.).",
   "",
   "Non-malicious patterns you must respect:",
-  "- A high-volume IP whose requests are almost all normal 200 responses (low failedRatio,",
-  "  zero probeHits) must NOT be judged malicious, no matter how large lowerBoundCount is.",
-  "  Volume alone is not malice.",
+  "- A high-volume IP requesting normal application/static/API paths with mostly 200/304",
+  "  responses, zero probeHits, and low failedRatio must NOT be judged malicious, no",
+  "  matter how large lowerBoundCount is. Volume alone is not malice.",
   "- When sampleSize is small, be cautious: prefer malicious=false or a low score rather",
   "  than convicting on thin data.",
   "",
@@ -48,10 +53,29 @@ function clampScore(n: number): number {
   return Math.max(0, Math.min(100, Math.round(n)));
 }
 
-// Workers AI JSON-mode output arrives either as { response: "<json string>" }
-// or as the parsed object directly, depending on model/binding version.
+// Workers AI JSON-mode output arrives as an OpenAI-style ChatCompletion
+// ({ choices: [{ message: { content } }] }) on gpt-oss and newer models, as
+// { response: "<json string>" } on classic models, or as a parsed object.
 function extractRaw(result: unknown): unknown {
   if (result === null || typeof result !== "object") return result;
+  if ("choices" in result) {
+    const choice = (result as { choices: unknown }).choices;
+    if (!Array.isArray(choice) || choice.length === 0) {
+      throw new Error("choices array is empty");
+    }
+    const first = choice[0] as { finish_reason?: unknown; message?: { content?: unknown } };
+    if (first.finish_reason === "length") throw new Error("output truncated at max_tokens");
+    const content = first.message?.content;
+    if (typeof content === "string") {
+      try {
+        return JSON.parse(content);
+      } catch {
+        throw new Error("choices[0].message.content is not valid JSON");
+      }
+    }
+    if (content && typeof content === "object") return content;
+    throw new Error("choices[0].message.content is missing");
+  }
   if ("response" in result) {
     const inner = (result as { response: unknown }).response;
     if (typeof inner === "string") {
