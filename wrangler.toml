@@ -21,7 +21,7 @@ enabled = true
 enabled = true
 
 [vars]
-ACCOUNT_ID = "d0ae2666ee029555c32bce4e1cc8987d"
+ACCOUNT_ID = "89969bdf9d5ab8202f8ad8b8ae2c40b8"
 AI_MODEL = "@cf/openai/gpt-oss-20b"
 SCORE_THRESHOLD = "70"
 MALICIOUS_HITS_THRESHOLD = "3"
