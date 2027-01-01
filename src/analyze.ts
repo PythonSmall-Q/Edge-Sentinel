@@ -1,11 +1,6 @@
 import { listZones } from "./zones";
-import {
-  queryFirewallEvents,
-  queryFailedRequests,
-  queryProbeRequests,
-  queryHttpVolumes,
-} from "./graphql";
-import { queryFailedTelemetry } from "./observability";
+import { queryAnalysis } from "./graphql";
+import { SubrequestBudgetError } from "./cf";
 import { getAsnType } from "./radar";
 import { isSearchEngineBot } from "./bots";
 import { buildFeatures } from "./aggregate";
@@ -16,13 +11,15 @@ import type {
   Zone,
   FirewallGroup,
   StatusGroup,
-  TelemetryIpCount,
   IpFeatures,
   ConfidentCount,
 } from "./types";
 
 const WINDOW_MINUTES = 15;
-const ZONE_BATCH_SIZE = 4;
+const MAX_JUDGEMENTS_PER_RUN = 100;
+const MAX_ASN_LOOKUPS_PER_RUN = 200;
+
+class AnalysisLimitError extends Error {}
 
 interface ZoneSummary {
   zoneId: string;
@@ -45,51 +42,56 @@ export async function runAnalysisLoop(env: Env): Promise<void> {
   const startIso = start.toISOString();
   const endIso = end.toISOString();
 
-  const zones = await listZones(env);
+  const zones = (await listZones(env)).sort((a, b) => a.id.localeCompare(b.id));
+  // Rotate the starting zone so a busy account does not always defer the same zones.
+  const offset = zones.length ? Math.floor(end.getTime() / (WINDOW_MINUTES * 60_000)) % zones.length : 0;
+  const orderedZones = zones.slice(offset).concat(zones.slice(0, offset));
   log("analysis.start", { zones: zones.length, start: startIso, end: endIso });
 
-  const telemetry = await queryFailedTelemetry(env, startIso, endIso);
   const minSampleSize = numVar(env.MIN_SAMPLE_SIZE, 30);
   const scoreThreshold = numVar(env.SCORE_THRESHOLD, 70);
+  const asnTypes = new Map<number, string>();
+  const budget = { judgements: 0, asnLookups: 0 };
 
-  for (let i = 0; i < zones.length; i += ZONE_BATCH_SIZE) {
-    const batch = zones.slice(i, i + ZONE_BATCH_SIZE);
-    const results = await Promise.allSettled(
-      batch.map((zone) =>
-        Promise.all([
-          queryFirewallEvents(env, zone.id, startIso, endIso),
-          queryFailedRequests(env, zone.id, startIso, endIso),
-          queryProbeRequests(env, zone.id, startIso, endIso),
-          queryHttpVolumes(env, zone.id, startIso, endIso),
-        ]),
-      ),
-    );
-
-    for (let j = 0; j < batch.length; j++) {
-      const zone = batch[j];
-      const result = results[j];
-      if (result.status === "rejected") {
-        logError("analysis.zone_query_failed", result.reason, {
+  for (const zone of orderedZones) {
+    try {
+      let data: Awaited<ReturnType<typeof queryAnalysis>>;
+      try {
+        data = await queryAnalysis(env, zone.id, startIso, endIso);
+      } catch (err) {
+        if (err instanceof SubrequestBudgetError) throw err;
+        logError("analysis.zone_query_failed", err, {
           zoneId: zone.id,
           zoneName: zone.name,
         });
         continue;
       }
-      try {
-        const [firewall, status, probes, httpVolumes] = result.value;
-        const summary = await analyzeZone(env, zone, {
-          firewall,
-          status,
-          probes,
-          httpVolumes,
-          telemetry,
-          minSampleSize,
-          scoreThreshold,
-        });
-        log("analysis.zone_summary", { ...summary });
-      } catch (err) {
-        logError("analysis.zone_failed", err, { zoneId: zone.id, zoneName: zone.name });
+      const [firewall, status, probes, httpVolumes] = data;
+      const summary = await analyzeZone(env, zone, {
+        firewall,
+        status,
+        probes,
+        httpVolumes,
+        minSampleSize,
+        scoreThreshold,
+        asnTypes,
+        budget,
+      });
+      log("analysis.zone_summary", { ...summary });
+      if (budget.judgements >= MAX_JUDGEMENTS_PER_RUN) {
+        log("analysis.judgement_limit_reached", { limit: MAX_JUDGEMENTS_PER_RUN });
+        break;
       }
+    } catch (err) {
+      if (err instanceof SubrequestBudgetError) {
+        log("analysis.subrequest_budget_exhausted", { zoneId: zone.id });
+        break;
+      }
+      if (err instanceof AnalysisLimitError) {
+        log("analysis.asn_lookup_limit_reached", { zoneId: zone.id, limit: MAX_ASN_LOOKUPS_PER_RUN });
+        break;
+      }
+      logError("analysis.zone_failed", err, { zoneId: zone.id, zoneName: zone.name });
     }
   }
 }
@@ -102,37 +104,20 @@ async function analyzeZone(
     status: StatusGroup[];
     probes: StatusGroup[];
     httpVolumes: Array<{ clientIP: string; count: ConfidentCount }>;
-    telemetry: TelemetryIpCount[];
     minSampleSize: number;
     scoreThreshold: number;
+    asnTypes: Map<number, string>;
+    budget: { judgements: number; asnLookups: number };
   },
 ): Promise<ZoneSummary> {
-  const { firewall, status, probes, httpVolumes, telemetry, minSampleSize, scoreThreshold } = input;
-
-  // Resolve each distinct ASN once, then exclude consumer ISPs and search bots
-  // across every data source (including all-status probe rows).
-  const asnTypes = new Map<number, string>();
-  await Promise.all(
-    [...new Set(firewall.map((row) => row.clientASN))].map(async (asn) => {
-      asnTypes.set(asn, await getAsnType(env, asn));
-    }),
-  );
-  const excludedIps = new Set(
-    firewall
-      .filter(
-        (row) => asnTypes.get(row.clientASN) === "ACCESS_ISP" || isSearchEngineBot(row.userAgent),
-      )
-      .map((row) => row.clientIP),
-  );
-
-  const features = buildFeatures(
-    zone.id,
-    firewall,
-    status.filter((r) => !excludedIps.has(r.clientIP)),
-    telemetry,
-    probes.filter((r) => !excludedIps.has(r.clientIP)),
-    httpVolumes.filter((r) => !excludedIps.has(r.clientIP)),
-  );
+  const { firewall, status, probes, httpVolumes, minSampleSize, scoreThreshold, asnTypes, budget } = input;
+  const features = buildFeatures(zone.id, firewall, status, probes, httpVolumes);
+  const firewallByIp = new Map<string, FirewallGroup[]>();
+  for (const row of firewall) {
+    const rows = firewallByIp.get(row.clientIP) ?? [];
+    rows.push(row);
+    firewallByIp.set(row.clientIP, rows);
+  }
 
   let ipsJudged = 0;
   let judgedMalicious = 0;
@@ -147,7 +132,26 @@ async function analyzeZone(
     // Deterministic cost guard: skip AI for IPs with zero probe hits and mostly
     // non-error traffic.
     if (feature.probeHits === 0 && feature.failedRatio < 0.5) continue;
+    if (budget.judgements >= MAX_JUDGEMENTS_PER_RUN) break;
 
+    const rows = firewallByIp.get(feature.ip) ?? [];
+    if (rows.some((row) => isSearchEngineBot(row.userAgent))) continue;
+    let excluded = false;
+    for (const asn of new Set(rows.map((row) => row.clientASN))) {
+      let asnType = asnTypes.get(asn);
+      if (asnType === undefined) {
+        if (budget.asnLookups >= MAX_ASN_LOOKUPS_PER_RUN) throw new AnalysisLimitError();
+        budget.asnLookups++;
+        asnType = await getAsnType(env, asn);
+        asnTypes.set(asn, asnType);
+      }
+      if (asnType === "ACCESS_ISP") {
+        excluded = true;
+        break;
+      }
+    }
+    if (excluded) continue;
+    budget.judgements++;
     ipsJudged++;
     const verdict = await judgeIp(env, feature);
     if (verdict.malicious && verdict.score >= scoreThreshold) {
@@ -228,7 +232,7 @@ async function recordMaliciousHit(
 
   await env.DB.prepare(
     `UPDATE ip_findings
-     SET status = 'challenged', rule_id = ?, challenged_at = ?, baseline_failed = ?
+     SET status = 'challenged', rule_id = ?, challenged_at = ?, baseline_failed = ?, release_checked_at = NULL
      WHERE zone_id = ? AND ip = ?`,
   )
     .bind(ruleId, nowIso, baselineFailed, zoneId, feature.ip)

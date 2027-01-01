@@ -2,40 +2,20 @@ import { cfGraphql } from "./cf";
 import { log } from "./config";
 import type { ConfidentCount, FirewallGroup, StatusGroup } from "./types";
 
-const FIREWALL_EVENTS_QUERY = `
-  query FirewallEvents($zoneTag: string, $start: Time, $end: Time) {
-    viewer {
-      zones(filter: { zoneTag: $zoneTag }) {
-        firewallEventsAdaptiveGroups(
+const FIREWALL_GROUPS = `
+        firewall: firewallEventsAdaptive(
           limit: 1000
           filter: { datetime_geq: $start, datetime_lt: $end }
-          orderBy: [count_DESC]
+          orderBy: [datetime_DESC]
         ) {
-          count
-          dimensions {
-            clientIP
-            clientAsn
-            userAgent
-          }
-          confidence(level: 0.95) {
-            count {
-              estimate
-              lower
-              upper
-              sampleSize
-            }
-          }
+          clientIP
+          clientAsn
+          userAgent
         }
-      }
-    }
-  }
 `;
 
-const FAILED_REQUESTS_QUERY = `
-  query FailedRequests($zoneTag: string, $start: Time, $end: Time) {
-    viewer {
-      zones(filter: { zoneTag: $zoneTag }) {
-        httpRequestsAdaptiveGroups(
+const FAILED_GROUPS = `
+        failed: httpRequestsAdaptiveGroups(
           limit: 1000
           filter: {
             datetime_geq: $start
@@ -59,9 +39,6 @@ const FAILED_REQUESTS_QUERY = `
             }
           }
         }
-      }
-    }
-  }
 `;
 
 // Probe-path patterns (GraphQL LIKE wildcards). Queried across ALL status
@@ -95,11 +72,8 @@ const PROBE_FILTER_OR = PROBE_PATH_LIKE_PATTERNS.map(
   (pattern) => `{ clientRequestPath_like: ${JSON.stringify(pattern)} }`,
 ).join(", ");
 
-const PROBE_REQUESTS_QUERY = `
-  query ProbeRequests($zoneTag: string, $start: Time, $end: Time) {
-    viewer {
-      zones(filter: { zoneTag: $zoneTag }) {
-        httpRequestsAdaptiveGroups(
+const PROBE_GROUPS = `
+        probes: httpRequestsAdaptiveGroups(
           limit: 1000
           filter: {
             datetime_geq: $start
@@ -123,21 +97,39 @@ const PROBE_REQUESTS_QUERY = `
             }
           }
         }
-      }
-    }
-  }
 `;
 
-interface GroupsData<TGroup> {
+const VOLUME_GROUPS = `
+        volumes: httpRequestsAdaptiveGroups(
+          limit: 1000
+          filter: { datetime_geq: $start, datetime_lt: $end }
+          orderBy: [count_DESC]
+        ) {
+          dimensions { clientIP }
+          confidence(level: 0.95) {
+            count { estimate lower upper sampleSize }
+          }
+        }
+`;
+
+function zoneQuery(name: string, groups: string): string {
+  return `query ${name}($zoneTag: string, $start: Time, $end: Time) {
+    viewer { zones(filter: { zoneTag: $zoneTag }) { ${groups} } }
+  }`;
+}
+
+const ANALYSIS_QUERY = zoneQuery(
+  "Analysis",
+  `${FIREWALL_GROUPS} ${FAILED_GROUPS} ${PROBE_GROUPS} ${VOLUME_GROUPS}`,
+);
+
+interface GroupsData {
   viewer: {
-    zones: Array<{
-      groups: TGroup[];
-    }>;
+    zones: Array<Record<string, unknown>>;
   };
 }
 
 interface RawGroup<TDimensions> {
-  count: number;
   dimensions: TDimensions;
   confidence: {
     count: ConfidentCount;
@@ -145,134 +137,78 @@ interface RawGroup<TDimensions> {
 }
 
 function unwrapGroups<TGroup, TDimensions>(
-  data: GroupsData<RawGroup<TDimensions>>,
+  data: GroupsData,
   zoneId: string,
-  event: string,
+  key: string,
   toFlat: (group: RawGroup<TDimensions>, count: ConfidentCount) => TGroup,
 ): TGroup[] {
-  const zone = data.viewer.zones[0];
+  const zone = data?.viewer?.zones?.[0];
   if (!zone) {
-    log(event, { zoneId, groups: 0, note: "zone not found in viewer response" });
-    return [];
+    throw new Error(`GraphQL response missing zone ${zoneId}`);
   }
-  return zone.groups.map((group) => toFlat(group, group.confidence.count));
-}
-
-// firewallEventsAdaptiveGroups over [start, end), grouped by clientIP/clientAsn/userAgent.
-// Judgements must use count.lower (95% confidence lower bound), never estimate.
-export async function queryFirewallEvents(
-  env: Env,
-  zoneId: string,
-  start: string,
-  end: string,
-): Promise<FirewallGroup[]> {
-  const data = await cfGraphql<
-    GroupsData<RawGroup<{ clientIP: string; clientAsn: number; userAgent: string }>>
-  >(env, FIREWALL_EVENTS_QUERY, { zoneTag: zoneId, start, end });
-  const groups = unwrapGroups<
-    FirewallGroup,
-    { clientIP: string; clientAsn: number; userAgent: string }
-  >(data, zoneId, "graphql.firewall_events", (group, count) => ({
-    clientIP: group.dimensions.clientIP,
-    clientASN: group.dimensions.clientAsn,
-    userAgent: group.dimensions.userAgent,
-    count,
-  }));
-  log("graphql.firewall_events", { zoneId, start, end, groups: groups.length });
-  return groups;
-}
-
-// httpRequestsAdaptiveGroups over [start, end) filtered to edgeResponseStatus >= 400,
-// grouped by clientIP/edgeResponseStatus/clientRequestPath.
-export async function queryFailedRequests(
-  env: Env,
-  zoneId: string,
-  start: string,
-  end: string,
-): Promise<StatusGroup[]> {
-  const data = await cfGraphql<
-    GroupsData<RawGroup<{ clientIP: string; edgeResponseStatus: number; clientRequestPath: string }>>
-  >(env, FAILED_REQUESTS_QUERY, { zoneTag: zoneId, start, end });
-  const groups = unwrapGroups<
-    StatusGroup,
-    { clientIP: string; edgeResponseStatus: number; clientRequestPath: string }
-  >(data, zoneId, "graphql.failed_requests", (group, count) => ({
-    clientIP: group.dimensions.clientIP,
-    edgeResponseStatus: group.dimensions.edgeResponseStatus,
-    clientRequestPath: group.dimensions.clientRequestPath,
-    count,
-  }));
-  log("graphql.failed_requests", { zoneId, start, end, groups: groups.length });
-  return groups;
-}
-
-// Total HTTP request volume per clientIP (all statuses, one row per IP).
-// Unlike firewallEventsAdaptiveGroups this also covers IPs that never
-// triggered a WAF rule, so sampleSize reflects real request volume.
-export async function queryHttpVolumes(
-  env: Env,
-  zoneId: string,
-  start: string,
-  end: string,
-): Promise<Array<{ clientIP: string; count: ConfidentCount }>> {
-  const data = await cfGraphql<
-    GroupsData<RawGroup<Record<string, never>>>
-  >(
-    env,
-    `
-      query HttpVolumes($zoneTag: string, $start: Time, $end: Time) {
-        viewer {
-          zones(filter: { zoneTag: $zoneTag }) {
-            httpRequestsAdaptiveGroups(
-              limit: 1000
-              filter: { datetime_geq: $start, datetime_lt: $end }
-              orderBy: [count_DESC]
-            ) {
-              dimensions {
-                clientIP
-              }
-              confidence(level: 0.95) {
-                count {
-                  estimate
-                  lower
-                  upper
-                  sampleSize
-                }
-              }
-            }
-          }
-        }
-      }
-    `,
-    { zoneTag: zoneId, start, end },
+  const groups = zone[key];
+  if (!Array.isArray(groups)) {
+    throw new Error(`GraphQL response missing ${key} groups for zone ${zoneId}`);
+  }
+  return (groups as RawGroup<TDimensions>[]).map((group) =>
+    toFlat(group, group.confidence.count),
   );
-  const zone = data.viewer.zones[0];
-  return (zone?.groups ?? []).map((g) => ({
-    clientIP: g.dimensions.clientIP,
-    count: g.confidence.count,
-  }));
 }
 
-// httpRequestsAdaptiveGroups across ALL status codes for paths matching
-// sensitive-file/config probes (catches SPA/Pages 200 fallback probes).
-export async function queryProbeRequests(
+type FirewallEvent = { clientIP: string; clientAsn: number | string; userAgent: string | null };
+type StatusDimensions = { clientIP: string; edgeResponseStatus: number; clientRequestPath: string };
+type VolumeDimensions = { clientIP: string };
+
+function firewallGroups(data: GroupsData, zoneId: string): FirewallGroup[] {
+  const events = data?.viewer?.zones?.[0]?.firewall;
+  if (!Array.isArray(events)) throw new Error(`GraphQL response missing firewall events for zone ${zoneId}`);
+  const groups = new Map<string, FirewallGroup>();
+  for (const event of events as FirewallEvent[]) {
+    const asn = Number(event.clientAsn);
+    if (!event.clientIP || !Number.isFinite(asn)) throw new Error(`Invalid firewall event for zone ${zoneId}`);
+    const userAgent = event.userAgent ?? "";
+    const key = JSON.stringify([event.clientIP, asn, userAgent]);
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        clientIP: event.clientIP,
+        clientASN: asn,
+        userAgent,
+        count: { estimate: 0, lower: 0, upper: 0, sampleSize: 0 },
+      };
+      groups.set(key, group);
+    }
+    // Raw observed events are not extrapolated to unsampled traffic.
+    group.count.estimate++;
+    group.count.lower++;
+    group.count.upper++;
+    group.count.sampleSize++;
+  }
+  return [...groups.values()];
+}
+
+function flattenStatus(group: RawGroup<StatusDimensions>, count: ConfidentCount): StatusGroup {
+  return { ...group.dimensions, count };
+}
+
+// Fetch all four datasets in one subrequest using GraphQL aliases.
+export async function queryAnalysis(
   env: Env,
   zoneId: string,
   start: string,
   end: string,
-): Promise<StatusGroup[]> {
-  const data = await cfGraphql<
-    GroupsData<RawGroup<{ clientIP: string; edgeResponseStatus: number; clientRequestPath: string }>>
-  >(env, PROBE_REQUESTS_QUERY, { zoneTag: zoneId, start, end });
-  const groups = unwrapGroups<
-    StatusGroup,
-    { clientIP: string; edgeResponseStatus: number; clientRequestPath: string }
-  >(data, zoneId, "graphql.probe_requests", (group, count) => ({
+): Promise<[FirewallGroup[], StatusGroup[], StatusGroup[], Array<{ clientIP: string; count: ConfidentCount }>]> {
+  const data = await cfGraphql<GroupsData>(env, ANALYSIS_QUERY, { zoneTag: zoneId, start, end });
+  const firewall = firewallGroups(data, zoneId);
+  const failed = unwrapGroups(data, zoneId, "failed", flattenStatus);
+  const probes = unwrapGroups(data, zoneId, "probes", flattenStatus);
+  const volumes = unwrapGroups(data, zoneId, "volumes", (group: RawGroup<VolumeDimensions>, count) => ({
     clientIP: group.dimensions.clientIP,
-    edgeResponseStatus: group.dimensions.edgeResponseStatus,
-    clientRequestPath: group.dimensions.clientRequestPath,
     count,
   }));
-  log("graphql.probe_requests", { zoneId, start, end, groups: groups.length });
-  return groups;
+  log("graphql.analysis", {
+    zoneId, start, end, firewall: firewall.length, failed: failed.length,
+    probes: probes.length, volumes: volumes.length,
+  });
+  return [firewall, failed, probes, volumes];
 }

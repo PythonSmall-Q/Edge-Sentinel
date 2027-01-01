@@ -33,13 +33,6 @@ export interface StatusGroup {
   count: ConfidentCount;
 }
 
-// Aggregated Workers Observability telemetry row (supplementary 404/429 source).
-export interface TelemetryIpCount {
-  clientIP: string;
-  status: number;
-  count: number;
-}
-
 export type AsnType =
   | "ACCESS_ISP"
   | "HOSTING_CLOUD_CONTENT"

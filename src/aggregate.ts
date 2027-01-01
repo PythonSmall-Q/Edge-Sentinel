@@ -1,7 +1,7 @@
 // Pure per-IP feature-vector aggregation. No I/O, no Env — inputs are the
-// already-fetched GraphQL/telemetry rows, output feeds the Workers AI judgement.
+// already-fetched GraphQL rows, output feeds the Workers AI judgement.
 
-import type { ConfidentCount, FirewallGroup, IpFeatures, StatusGroup, TelemetryIpCount } from "./types";
+import type { ConfidentCount, FirewallGroup, IpFeatures, StatusGroup } from "./types";
 
 export const PROBE_PATHS: readonly string[] = [
   "/wp-admin",
@@ -71,7 +71,6 @@ export function buildFeatures(
   zoneId: string,
   firewall: FirewallGroup[],
   status: StatusGroup[],
-  telemetry: TelemetryIpCount[],
   probes: StatusGroup[] = [],
   httpVolumes: Array<{ clientIP: string; count: ConfidentCount }> = [],
 ): IpFeatures[] {
@@ -123,12 +122,6 @@ export function buildFeatures(
     if (prev === undefined || row.edgeResponseStatus < prev) {
       acc.probeSamples.set(row.clientRequestPath, row.edgeResponseStatus);
     }
-  }
-
-  for (const row of telemetry) {
-    const acc = get(row.clientIP);
-    if (row.status === 404) acc.notFoundCount += row.count;
-    if (row.status === 429) acc.rateLimitedCount += row.count;
   }
 
   const features: IpFeatures[] = [];

@@ -8,23 +8,26 @@ edge-sentinel is a security-automation project running on Cloudflare Workers (pu
 
 The project consists of two cron loops (see `[triggers]` in `wrangler.toml`):
 
-- **Analysis loop (every 15 minutes, `*/15 * * * *`)**: iterates over all zones in the account, pulls GraphQL analytics and Observability telemetry, aggregates per-IP feature vectors (including sensitive-path probes across **all** status codes, so scanners hitting a 200 SPA fallback page are still caught), and asks Workers AI (JSON mode) for a verdict. High-confidence scanners (`score >= 90` with ≥ 5 probe hits) are challenged immediately; other malicious IPs accumulate `malicious_hits` in D1 within a 24-hour rolling window (decaying by 1 on a benign verdict) and are challenged at 3 hits.
-- **Release loop (daily, `23 3 * * *`)**: re-checks every IP in the `challenged` state. If its 404/429 volume has dropped ≥ 90% relative to the challenge-time baseline, or it has stayed quiet past the 7-day window, the Access Rule is deleted and the IP marked `released`.
+- **Analysis loop (every 15 minutes, `*/15 * * * *`)**: queries GraphQL analytics per zone, aggregates per-IP feature vectors (including sensitive-path probes across **all** status codes, so scanners hitting a 200 SPA fallback page are still caught), and asks Workers AI (JSON mode) for a verdict. High-confidence scanners (`score >= 90` with ≥ 5 probe hits) are challenged immediately; other malicious IPs accumulate `malicious_hits` in D1 within a 24-hour rolling window (decaying by 1 on a benign verdict) and are challenged at 3 hits.
+- **Release loop (daily, `23 3 * * *`)**: reviews a bounded batch of challenged IPs, least recently checked first. If an IP's 404/429 volume has dropped ≥ 90% relative to the challenge-time baseline, or it has stayed quiet past the 7-day window, the Access Rule is deleted and the IP marked `released`. Large backlogs take multiple daily runs.
 
 The cron entry point lives in `src/index.ts`, dispatching on `event.cron` to `runAnalysisLoop` / `runReleaseLoop`, with `ctx.waitUntil` guaranteeing the async work completes.
 
 ## Data sources
 
-- **GraphQL Analytics (primary)**
-  - `firewallEventsAdaptiveGroups`: WAF / firewall events, grouped by clientIP / clientASN / userAgent.
+- **GraphQL Analytics**
+  - `firewallEventsAdaptive`: up to 1,000 recent raw WAF / firewall events per zone, grouped locally by IP / ASN / user agent. This dataset is available on the Free plan; `firewallEventsAdaptiveGroups` is not.
   - `httpRequestsAdaptiveGroups`: all failed responses (`edgeResponseStatus >= 400`), plus a separate all-status query filtered to sensitive-path probes (`clientRequestPath_like` wildcards) to catch 200-fallback scanners.
-  - Both queries request `confidence(level: 0.95)` intervals. **All judgements use the `lower` confidence bound, never `estimate`**, avoiding false positives caused by adaptive-sampling overestimates.
-- **Workers Observability `telemetry/query` (supplementary)**: additional 404/429 counts to cross-check the GraphQL results. If the token lacks the required permission this source degrades gracefully to an empty result and the loop keeps working.
-- **Radar ASN classification + D1 cache**: ASN types (ACCESS_ISP / HOSTING_CLOUD_CONTENT / ORGANIZATION / UNKNOWN) are looked up via Cloudflare Radar and cached in the D1 `asn_cache` table (7-day TTL). ACCESS_ISP sources (consumer ISPs / residential broadband) and search-engine crawlers are excluded from any banning decision.
+  - HTTP queries use the `lower` 95% confidence bound, never the estimate. Raw firewall events are counted as observed, without extrapolation.
+- **Radar ASN classification + D1 cache**: ASN types (ACCESS_ISP / HOSTING_CLOUD_CONTENT / ORGANIZATION / UNKNOWN) are looked up via Cloudflare Radar and cached in the D1 `asn_cache` table (7-day TTL). IPs identified as ACCESS_ISP sources or search-engine crawlers in the returned firewall events are excluded from banning decisions; IPs without matching events cannot be classified this way.
+
+Workers Observability is not queried: account-level logs may lack client IPs and cannot reliably be attributed to a zone or deduplicated against GraphQL. This also eliminates the telemetry discovery failure and its subrequests.
+
+Each invocation is capped at 45 external subrequests, below the Free plan's 50-request limit. Analysis combines all four datasets into one request per zone, rotates the starting zone and processes at most 100 AI verdicts and 200 distinct ASN lookups per run. If a budget is exhausted, some traffic windows may not be analyzed. Release checks use one GraphQL request per IP and a second request only when deleting a rule; the query looks back at most 29 days to stay within GraphQL retention limits.
 
 ## D1 schema
 
-See `migrations/0001_init.sql`:
+See `migrations/`:
 
 ### `ip_findings` — IP verdict and challenge state
 
@@ -38,6 +41,7 @@ See `migrations/0001_init.sql`:
 | `rule_id` | TEXT | ID of the created Access Rule (used to delete it on release) |
 | `challenged_at` | TEXT | Challenge time (ISO string) |
 | `released_at` | TEXT | Release time |
+| `release_checked_at` | TEXT | Last release review time, used to rotate the daily queue |
 | `baseline_failed` | REAL | 404/429 volume baseline at challenge time (reference for release review) |
 | `last_score` | INTEGER | Most recent AI score (0–100) |
 | `last_reason` | TEXT | Most recent AI verdict reason |
@@ -75,6 +79,8 @@ wrangler secret put CF_API_TOKEN
 wrangler deploy
 ```
 
+Existing deployments must apply `0003_release_checked_at.sql` before deploying this version.
+
 ## Minimum API token permissions
 
 `CF_API_TOKEN` only needs:
@@ -82,7 +88,6 @@ wrangler deploy
 - **Zone Read** (list zones, query analytics)
 - **Analytics Read** (GraphQL Analytics)
 - **Firewall Services Edit** (create / delete IP Access Rules)
-- **Workers Observability Edit** (account-level; optional — the `telemetry/query` endpoint only accepts the Write scope. Without it the supplementary source is skipped and GraphQL covers 404/429 on its own.)
 
 ## Tunable thresholds (`[vars]` in wrangler.toml)
 

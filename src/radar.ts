@@ -1,4 +1,4 @@
-import { cfApi } from "./cf";
+import { cfApi, SubrequestBudgetError } from "./cf";
 import { log, logError } from "./config";
 import type { AsnType } from "./types";
 
@@ -77,6 +77,7 @@ export async function getAsnType(env: Env, asn: number): Promise<AsnType> {
     log("asn_classified", { asn, asnType });
     return asnType;
   } catch (err) {
+    if (err instanceof SubrequestBudgetError) throw err;
     logError("asn_radar_failed", err, { asn });
     return "UNKNOWN";
   }
