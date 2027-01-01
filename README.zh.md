@@ -8,23 +8,26 @@ edge-sentinel 是一个运行在 Cloudflare Workers 上的安全自动化项目�
 
 项目由两个 Cron 闭环组成（见 `wrangler.toml` 的 `[triggers]`）：
 
-- **分析循环（每 15 分钟，`*/15 * * * *`）**：遍历账户下所有 Zone，拉取 GraphQL 分析与 Observability 遥测数据，按 IP 聚合特征向量（包含**全状态码**的敏感路径探测，前端 200 兜底页下的扫描行为同样会被识别），调用 Workers AI（JSON 模式）给出判定。高置信度扫描（`score >= 90` 且探测命中 ≥ 5）单次即封；其余恶意 IP 在 D1 中按 24 小时滚动窗口累计 `malicious_hits`（良性判定衰减 1 次），达到 3 次后创建 Zone 级 IP Access Rule（`mode: "js_challenge"`），并将基线数据写入 D1 以便后续复核。
-- **释放循环（每日，`23 3 * * *`）**：复查所有处于 challenged 状态的 IP。若其 404/429 流量相对封禁时基线下降 ≥ 90%，或已过 7 天窗口仍保持安静，则删除对应 Access Rule 并标记为 released。
+- **分析循环（每 15 分钟，`*/15 * * * *`）**：按 Zone 查询 GraphQL 分析数据并聚合 IP 特征（包含**全状态码**的敏感路径探测），调用 Workers AI 判定。高置信度扫描单次即封；其余恶意 IP 在 24 小时窗口内累计命中，达到 3 次后创建 JS Challenge 规则。
+- **释放循环（每日，`23 3 * * *`）**：优先复查最久未检查的 challenged IP，单次处理数量受限。404/429 流量相对基线下降 ≥ 90%，或超过 7 天窗口仍安静时，删除规则并标记为 released。大量积压需多个每日周期处理。
 
 Cron 调度入口在 `src/index.ts`，按 `event.cron` 分发到 `runAnalysisLoop` / `runReleaseLoop`，并通过 `ctx.waitUntil` 保证异步任务执行完整。
 
 ## 数据源
 
-- **GraphQL Analytics（主要来源）**
-  - `firewallEventsAdaptiveGroups`：WAF / 防火墙事件，按 clientIP / clientASN / userAgent 分组。
+- **GraphQL Analytics**
+  - `firewallEventsAdaptive`：每个 Zone 最多获取 1,000 条近期原始 WAF / 防火墙事件，在本地按 IP / ASN / User-Agent 分组。此数据集支持免费套餐；`firewallEventsAdaptiveGroups` 不支持。
   - `httpRequestsAdaptiveGroups`：所有失败响应（`edgeResponseStatus >= 400`），外加一条**全状态码**敏感路径探测查询（`clientRequestPath_like` 通配符），用于识别返回 200 兜底页的扫描器。
-  - 两组查询都带 `confidence(level: 0.95)` 置信区间。**判定一律使用 `lower`（置信下界），绝不使用 `estimate`**，避免自适应采样高估导致的误伤。
-- **Workers Observability `telemetry/query`（补充来源）**：补充统计 404/429 计数，用于交叉验证 GraphQL 结果。
-- **Radar ASN 分类 + D1 缓存**：通过 Cloudflare Radar 查询 ASN 类型（ACCESS_ISP / HOSTING_CLOUD_CONTENT / ORGANIZATION / UNKNOWN），结果缓存到 D1 `asn_cache` 表（7 天 TTL）。ACCESS_ISP（运营商/住宅宽带）以及搜索引擎爬虫会被排除，不参与封禁判定。
+  - HTTP 查询使用 95% 置信区间的 `lower` 下界，不使用估计值。原始防火墙事件按观测数量统计，不外推。
+- **Radar ASN 分类 + D1 缓存**：通过 Cloudflare Radar 查询 ASN 类型（ACCESS_ISP / HOSTING_CLOUD_CONTENT / ORGANIZATION / UNKNOWN），结果缓存到 D1 `asn_cache` 表（7 天 TTL）。返回的防火墙事件中识别出的 ACCESS_ISP 和搜索引擎爬虫会被排除；没有匹配事件的 IP 无法通过此方式分类。
+
+不再查询 Workers Observability：账户级日志可能缺少客户端 IP，且无法可靠地归属 Zone 或与 GraphQL 去重，同时避免了字段发现错误及其子请求。
+
+每次调用最多发出 45 个外部子请求，低于免费套餐的 50 次限制。分析将四组数据合并为每个 Zone 一次请求，轮换起始 Zone，每次最多进行 100 次 AI 判定和 200 次不同 ASN 查询；预算耗尽时可能有部分流量窗口未被分析。释放复查每个 IP 发出一次 GraphQL 请求，仅删除规则时发出第二次请求；查询最多回溯 29 天以符合 GraphQL 保留期限。
 
 ## D1 表结构
 
-见 `migrations/0001_init.sql`：
+见 `migrations/`：
 
 ### `ip_findings` —— IP 判定与封禁状态
 
@@ -38,6 +41,7 @@ Cron 调度入口在 `src/index.ts`，按 `event.cron` 分发到 `runAnalysisLoo
 | `rule_id` | TEXT | 已创建的 Access Rule ID（释放时据此删除） |
 | `challenged_at` | TEXT | 封禁时间（ISO 字符串） |
 | `released_at` | TEXT | 释放时间 |
+| `release_checked_at` | TEXT | 上次释放复查时间，用于轮换每日队列 |
 | `baseline_failed` | REAL | 封禁时 404/429 流量基线（释放复核的对照值） |
 | `last_score` | INTEGER | 最近一次 AI 评分（0–100） |
 | `last_reason` | TEXT | 最近一次 AI 判定理由 |
@@ -75,6 +79,8 @@ wrangler secret put CF_API_TOKEN
 wrangler deploy
 ```
 
+现有部署必须先应用 `0003_release_checked_at.sql` 迁移，再部署此版本。
+
 ## API Token 最小权限
 
 `CF_API_TOKEN` 只需授予以下权限：
@@ -82,7 +88,6 @@ wrangler deploy
 - **Zone Read**（列出 Zone、查询分析数据）
 - **Analytics Read**（GraphQL Analytics）
 - **Firewall Services Edit**（创建 / 删除 IP Access Rule）
-- **Workers Observability Edit**（账户级，可选；`telemetry/query` 端点仅接受 Write 权限。未授予时补充数据源自动跳过，404/429 分析由 GraphQL 独立承担）
 
 ## 可调阈值变量（wrangler.toml `[vars]`）
 

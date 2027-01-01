@@ -45,10 +45,6 @@ const VERDICT_SCHEMA = {
   additionalProperties: false,
 } as const;
 
-function aiError(message: string): AiVerdict {
-  return { malicious: false, score: 0, reason: `ai_error: ${message}` };
-}
-
 function clampScore(n: number): number {
   return Math.max(0, Math.min(100, Math.round(n)));
 }
@@ -126,6 +122,6 @@ export async function judgeIp(env: Env, features: IpFeatures): Promise<AiVerdict
     return verdict;
   } catch (err) {
     logError("ai_verdict_failed", err, { zoneId: features.zoneId, ip: features.ip });
-    return aiError(err instanceof Error ? err.message : String(err));
+    throw err;
   }
 }
